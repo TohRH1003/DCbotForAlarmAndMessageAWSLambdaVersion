@@ -1,0 +1,202 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Discord event bot - serverless version.
+  Three Lambdas (interactions-handler, alarm-firer, image-reply) + DynamoDB + S3.
+  The keyword-image feature still needs a separate always-on "listener" process
+  (see /listener) since Lambda cannot receive raw Discord Gateway messages.
+
+Parameters:
+  DiscordBotToken:
+    Type: String
+    NoEcho: true
+    Description: Your Discord bot token (Bot tab in the Developer Portal)
+  DiscordPublicKey:
+    Type: String
+    Description: Your Discord application's public key (General Information tab in the Developer Portal)
+  Timezone:
+    Type: String
+    Default: Asia/Kuala_Lumpur
+    Description: IANA timezone used to interpret /remind times and schedule daily repeats
+  ListenerSharedSecret:
+    Type: String
+    NoEcho: true
+    Description: Shared secret the listener sends so image-reply rejects unauthenticated callers
+  BedrockModelId:
+    Type: String
+    Default: deepseek.v3-v1:0
+    Description: >
+      Bedrock model backing /ask. DeepSeek-V3.1 has no cross-region inference profile, so this
+      is the bare model ID (no "us." prefix) and the stack must be deployed to a region where
+      the model is available in-region (us-east-2, us-east-1, us-west-2, eu-west-2, ap-southeast-3, ...).
+  BedrockMaxTokens:
+    Type: Number
+    Default: 2000
+    Description: Max output tokens per /ask answer (DeepSeek-V3.1 supports up to 8192)
+
+Globals:
+  Function:
+    Runtime: java17
+    MemorySize: 512
+    Timeout: 10
+    Architectures:
+      - x86_64
+
+Resources:
+
+  ## ---------- Storage ----------
+  ## (AlarmsDynamoTable, with its GuildIndex GSI, is defined further down)
+
+  ImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  ## ---------- EventBridge Scheduler execution role ----------
+  ## Scheduler assumes this role to invoke AlarmFirerFunction on your behalf.
+
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeAlarmFirer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt AlarmFirerFunction.Arn
+
+  ## ---------- Lambda: handles /remind slash command interactions ----------
+
+  InteractionsHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/interactions-handler
+      Handler: com.eventbot.interactions.InteractionsHandler::handleRequest
+      FunctionUrlConfig:
+        AuthType: NONE  # Discord calls this directly; requests are authenticated via Ed25519 signature instead
+      Environment:
+        Variables:
+          DISCORD_PUBLIC_KEY: !Ref DiscordPublicKey
+          ALARMS_TABLE_NAME: !Ref AlarmsDynamoTable
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+          ALARM_FIRER_FUNCTION_ARN: !GetAtt AlarmFirerFunction.Arn
+          ASK_WORKER_FUNCTION_ARN: !GetAtt AskWorkerFunction.Arn
+          TIMEZONE: !Ref Timezone
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlarmsDynamoTable
+        - LambdaInvokePolicy:
+            FunctionName: !Ref AskWorkerFunction
+        - Statement:
+            - Effect: Allow
+              Action:
+                - scheduler:CreateSchedule
+                - scheduler:DeleteSchedule
+                - scheduler:GetSchedule
+              Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/alarm-*"
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SchedulerInvokeRole.Arn
+
+  ## ---------- Lambda: fires reminders on schedule ----------
+
+  AlarmFirerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/alarm-firer
+      Handler: com.eventbot.firer.AlarmFirerHandler::handleRequest
+      Environment:
+        Variables:
+          DISCORD_BOT_TOKEN: !Ref DiscordBotToken
+          ALARMS_TABLE_NAME: !Ref AlarmsDynamoTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlarmsDynamoTable
+
+  ## ---------- Lambda: fetches an image from S3 and posts it to Discord ----------
+
+  ImageReplyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/image-reply
+      Handler: com.eventbot.imagereply.ImageReplyHandler::handleRequest
+      FunctionUrlConfig:
+        AuthType: NONE  # protected instead by the x-listener-secret header check in code
+      Environment:
+        Variables:
+          DISCORD_BOT_TOKEN: !Ref DiscordBotToken
+          IMAGES_BUCKET_NAME: !Ref ImagesBucket
+          LISTENER_SHARED_SECRET: !Ref ListenerSharedSecret
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImagesBucket
+
+  ## ---------- Lambda: answers /ask via Amazon Bedrock ----------
+  ## Invoked asynchronously by InteractionsHandlerFunction, never by Discord directly - Discord's
+  ## 3-second interaction deadline is far shorter than a Bedrock call, so /ask is answered with a
+  ## deferred response and this function edits that message once the model replies.
+
+  AskWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambdas/ask-worker
+      Handler: com.eventbot.ask.AskWorkerHandler::handleRequest
+      Timeout: 120        # generous: a long answer can take a while; the interaction token lasts 15 min
+      MemorySize: 1024    # mostly to cut the Java cold start, not for the workload itself
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_MAX_TOKENS: !Ref BedrockMaxTokens
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              # Foundation-model ARNs have an empty account-id segment - the "::" is intentional.
+              Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+
+  ## ---------- DynamoDB table with a GSI for /remind list ----------
+
+  AlarmsDynamoTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: guildId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: GuildIndex
+          KeySchema:
+            - AttributeName: guildId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+Outputs:
+  InteractionsEndpointUrl:
+    Description: Paste this into Discord Developer Portal -> General Information -> Interactions Endpoint URL
+    Value: !GetAtt InteractionsHandlerFunctionUrl.FunctionUrl
+  ImageReplyFunctionUrl:
+    Description: Set this as IMAGE_REPLY_FUNCTION_URL in the listener's environment
+    Value: !GetAtt ImageReplyFunctionUrl.FunctionUrl
+  ImagesBucketName:
+    Description: Upload your keyword-triggered images to this bucket
+    Value: !Ref ImagesBucket
+  AlarmsTableName:
+    Value: !Ref AlarmsDynamoTable

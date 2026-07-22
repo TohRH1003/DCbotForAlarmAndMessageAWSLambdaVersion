@@ -1,0 +1,52 @@
+[
+  {
+    "name": "remind",
+    "description": "Manage event reminders that tag members",
+    "options": [
+      {
+        "name": "create",
+        "description": "Create a new event reminder",
+        "type": 1,
+        "options": [
+          { "name": "time", "description": "Date & time as yyyy-MM-dd HH:mm, 24hr (e.g. 2026-07-15 18:00)", "type": 3, "required": true },
+          { "name": "message", "description": "What should the reminder say?", "type": 3, "required": true },
+          { "name": "user1", "description": "User to tag", "type": 6, "required": true },
+          { "name": "user2", "description": "Additional user to tag (optional)", "type": 6, "required": false },
+          { "name": "user3", "description": "Additional user to tag (optional)", "type": 6, "required": false },
+          { "name": "user4", "description": "Additional user to tag (optional)", "type": 6, "required": false },
+          { "name": "user5", "description": "Additional user to tag (optional)", "type": 6, "required": false },
+          {
+            "name": "repeat",
+            "description": "Repeat this reminder? Defaults to one-time only.",
+            "type": 3,
+            "required": false,
+            "choices": [
+              { "name": "One-time (default)", "value": "none" },
+              { "name": "Every day", "value": "daily" }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "list",
+        "description": "List upcoming reminders in this server",
+        "type": 1
+      },
+      {
+        "name": "cancel",
+        "description": "Cancel a reminder",
+        "type": 1,
+        "options": [
+          { "name": "id", "description": "The reminder ID (shown in /remind list)", "type": 3, "required": true }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "ask",
+    "description": "Ask an AI model a question",
+    "options": [
+      { "name": "question", "description": "What do you want to ask?", "type": 3, "required": true }
+    ]
+  }
+]

@@ -1,0 +1,114 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Runs the Discord keyword listener as an always-on ECS Fargate task.
+  No load balancer or inbound rules are needed - the listener only makes outbound
+  connections (to Discord's Gateway and to the image-reply Lambda), it never receives any.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Your default VPC works fine - find it with 'aws ec2 describe-vpcs'
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnets (with a route to an Internet Gateway) to run the task in
+  ContainerImageUri:
+    Type: String
+    Description: Full ECR image URI, e.g. 123456789012.dkr.ecr.ap-southeast-1.amazonaws.com/discord-listener:latest
+  DiscordBotToken:
+    Type: String
+    NoEcho: true
+  ImageReplyFunctionUrl:
+    Type: String
+    Description: The ImageReplyFunctionUrl output from the Lambda stack (template.yaml)
+  ListenerSharedSecret:
+    Type: String
+    NoEcho: true
+    Description: Must match the ListenerSharedSecret you gave 'sam deploy' for the Lambda stack
+
+Resources:
+
+  ListenerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/discord-listener
+      RetentionInDays: 14
+
+  # Lets ECS itself pull the image from ECR and write container logs to CloudWatch.
+  # This is NOT the listener's own permissions - the listener doesn't call any AWS APIs.
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  ListenerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Discord listener - outbound only, no inbound rules needed
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: discord-listener-cluster
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: discord-listener
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: discord-listener
+          Image: !Ref ContainerImageUri
+          Essential: true
+          Environment:
+            - Name: DISCORD_BOT_TOKEN
+              Value: !Ref DiscordBotToken
+            - Name: IMAGE_REPLY_FUNCTION_URL
+              Value: !Ref ImageReplyFunctionUrl
+            - Name: LISTENER_SHARED_SECRET
+              Value: !Ref ListenerSharedSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ListenerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: listener
+
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: discord-listener-service
+      Cluster: !Ref Cluster
+      DesiredCount: 1
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref ListenerSecurityGroup
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  LogGroup:
+    Value: !Ref ListenerLogGroup

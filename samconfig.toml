@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "discord-event-bot"
+resolve_s3 = true
+s3_prefix = "discord-event-bot"
+region = "us-east-2"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "DiscordPublicKey=\"04d11181c0b26906f94dc86541efb350da4b0ed2660ed9a021e5070515f00eea\" Timezone=\"Asia/Kuala_Lumpur\""
+image_repositories = []
+
+[default.global.parameters]
+region = "us-east-2"

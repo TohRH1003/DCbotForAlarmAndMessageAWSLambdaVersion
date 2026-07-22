@@ -1,0 +1,10 @@
+# Build output - the image compiles its own jar in the build stage, so copying a locally-built
+# target/ in would just bloat the build context (and risk shipping a stale jar).
+target/
+dependency-reduced-pom.xml
+
+# Docs and deploy config are not needed inside the image
+DEPLOY_ECS.md
+ecs-template.yaml
+Dockerfile
+.dockerignore
